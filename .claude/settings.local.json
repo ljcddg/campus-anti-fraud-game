@@ -1,0 +1,13 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(git init *)",
+      "Bash(gh auth *)",
+      "Bash(git config *)",
+      "Bash(where gh *)",
+      "Bash(git remote *)",
+      "Bash(curl -s -X POST https://api.github.com/user/repos -H 'Accept: application/vnd.github.v3+json' -d '{\"name\":\"campus-anti-fraud-game\",\"description\":\"校园反诈小游戏\",\"private\":false}')",
+      "Bash(git add *)"
+    ]
+  }
+}

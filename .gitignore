@@ -1,0 +1,23 @@
+# 构建输出
+build/
+dist/
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+*.egg
+.venv/
+venv/
+
+# IDE
+.idea/
+.vscode/
+
+# 游戏存档
+game_save.json
+save_data.json
+
+# 系统文件
+Thumbs.db
+.DS_Store
