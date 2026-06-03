@@ -1,6 +1,7 @@
 # 构建输出
 build/
 dist/
+*.spec
 
 # Python
 __pycache__/
@@ -13,10 +14,25 @@ venv/
 # IDE
 .idea/
 .vscode/
+.cursor/
 
-# 游戏存档
+# 测试
+.pytest_cache/
+
+# 游戏存档 / 用户本地数据
 game_save.json
 save_data.json
+settings.json
+achievements.json
+
+# 工具脚本
+replace_achievement.py
+
+# Claude 本地配置
+.claude/
+
+# 二进制文档
+md/*.docx
 
 # 系统文件
 Thumbs.db

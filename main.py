@@ -1,11 +1,28 @@
+import os
+import sys
+
+# 设置正确的 Tcl/Tk 库路径
+# 对于虚拟环境，使用基础 Python 安装路径
+base_prefix = getattr(sys, 'base_prefix', sys.prefix)
+tcl_path = os.path.join(base_prefix, 'tcl', 'tcl8.6')
+tk_path = os.path.join(base_prefix, 'tcl', 'tk8.6')
+
+if os.path.exists(tcl_path):
+    os.environ['TCL_LIBRARY'] = tcl_path
+if os.path.exists(tk_path):
+    os.environ['TK_LIBRARY'] = tk_path
+
 import tkinter as tk
 from tkinter import messagebox
 import json
-import os
-import sys
-from PIL import Image, ImageTk  # 需要安装 pillow
-import pygame  # 用于播放背景音乐
-
+# Deleted:import sys
+from PIL import Image, ImageTk
+import pygame
+from chapter_manager import ChapterManager
+from effects_manager import EffectsManager
+from core.game_state import GameStateManager
+from core.resource_manager import ResourceManager
+from core.audio_manager import AudioManager
 
 def resource_path(relative_path):
     """获取资源文件的绝对路径，支持开发环境和打包后的环境"""
@@ -17,7 +34,7 @@ def resource_path(relative_path):
 class AntiFraudGame:
     def __init__(self, root):
         self.root = root
-        self.root.title("咸师反诈迷雾：深渊之恋")
+        self.root.title("咸师反诈迷雾")
 
         # 1. 硬件全屏适配
         self.root.attributes("-fullscreen", True)
@@ -25,8 +42,9 @@ class AntiFraudGame:
         self.sh = self.root.winfo_screenheight()
 
         self.save_file = "game_save.json"
-        self.settings_file = ".claude/settings.local.json"
-        self.bgm_volume = self.load_bgm_volume()  # 从配置文件加载音量
+        
+        # 当前章节
+        self.current_chapter = "chapter1"
 
         # 流式输出相关
         self.typing_text = ""
@@ -37,13 +55,16 @@ class AntiFraudGame:
         # 自动播放相关
         self.auto_play = False  # 自动播放状态
         self.auto_play_id = None  # 自动播放定时器ID
-        self.auto_play_delay = 2000  # 自动继续延迟（毫秒）
+        # 从 settings.json 加载自动播放延迟，默认 2000
+        self.auto_play_delay = self.load_auto_play_delay()  # 自动继续延迟（毫秒）
 
-        # 多结局系统状态
-        self.flags = set()            # 标记集合：追踪玩家选择
-        self.clues_collected = []     # 收集的隐藏线索
-        self.money_lost = 0           # 累计损失金额
-        self.current_ending = None    # 当前结局ID
+        # --- 初始化核心组件 ---
+        self.state_manager = GameStateManager()
+        self.resource_manager = ResourceManager(self.sw, self.sh)
+        self.audio_manager = AudioManager()
+
+        # --- 加载成就配置 ---
+        self.achievements_config = self._load_achievements_config()
 
         # --- 加载图片资源 ---
         self.load_assets()
@@ -51,188 +72,49 @@ class AntiFraudGame:
         # --- 初始化并播放背景音乐 ---
         self.init_bgm()
 
-        # 2. 剧情分镜数据库
-        # 索引结构说明：
-        # 0-9:   第一幕：初遇（10节点，含hidden_clue_1）
-        # 10-17: 第二幕：升温（8节点，含hidden_clue_2）
-        # 18:    第一选择（3选项，都跳到19）
-        # 19-30: 第三幕：变故（12节点，含hidden_clue_3）
-        # 31:    第二选择（2选项：all_in跳32，report跳41）
-        # 32-39: 结局1：梦碎深渊（8节点）
-        # 40-48: 结局2：理性胜利（9节点）
-        # 49-57: 结局3暧昧陷阱前半（9节点）
-        # 58-59: 结局3第二次选择（2选项，都跳60）
-        # 60-66: 结局3后半（7节点）
-        # 67-68: 结局3第三次选择（2选项，都跳69）
-        # 69-75: 结局3结局部分（7节点）
-        # 76-86: 结局4：反诈先锋（11节点）
-        # 87-101: 结局5：迷雾真相（15节点）
-        self.script = [
-            # --- 第一幕：初遇 (使用 index.jpg) ---
-            {"role": "旁白", "content": "九月的咸阳，空气中弥漫着淡淡的桂花香。", "bg": "index"},
-            {"role": "旁白", "content": "你拖着沉重的行李箱穿过咸师南门，轮子在青石板上发出刺耳的摩擦声。", "bg": "index"},
-            {"role": "心理", "content": "看着陌生的教学楼和匆忙的人群，你突然觉得，大学生活似乎比想象中更孤独。", "bg": "index"},
-            {"role": "旁白", "content": "你注意到学姐说的\"南门台阶\"，但你在校园里从未见过这个地方。", "bg": "index", "hidden_clue": "clue_1"},
-            {"role": "系统", "content": "夜晚，宿舍灯火微黄。你蜷缩在硬板床上，在表白墙发出了求助帖。", "bg": "index"},
-            {"role": "系统", "content": "屏幕熄灭又亮起，一个叫\"林舒\"的头像出现在你的私信列表。", "bg": "index"},
-            {"role": "林舒学姐", "content": "\"学弟你好呀，我看你对转专业挺迷茫的？我是生科院大二的。\"", "bg": "index"},
-            {"role": "林舒学姐", "content": "\"去年我也像你一样，在南门台阶上坐了一下午，差点因为错过面试哭鼻子。\"", "bg": "index"},
-            {"role": "林舒学姐", "content": "\"这是我当时整理的避坑指南，发你看看？希望能帮到你。\"", "bg": "index"},
+        # --- 初始化章节管理器 ---
+        self.chapter_manager = ChapterManager()
 
-            # --- 第二幕：升温 (使用 pg1.jpg 图书馆) ---
-            {"role": "旁白", "content": "接下来的半个月，\'林舒学姐\'成了你手机里最活跃的符号。", "bg": "pg1"},
-            {"role": "林舒学姐", "content": "\"快去二食堂，砂锅阿姨今天多给了我两块肉，今天一定有好事发生！\"", "bg": "pg1"},
-            {"role": "心理", "content": "这种琐碎的关怀让你产生了一种错觉——仿佛有人正温柔地注视着你。", "bg": "pg1"},
-            {"role": "林舒学姐", "content": "\"对了学弟，我生日是2月30号哦，到时候记得给我发生日祝福～\"", "bg": "pg1", "hidden_clue": "clue_2"},
-            {"role": "林舒学姐", "content": "\"学弟，看你朋友圈说感冒了？我在存包柜给你留了梨汤，记得取。\"", "bg": "pg1"},
-            {"role": "旁白", "content": "你在那个长满苔藓的石凳上找到了梨汤，杯壁还是温热的。", "bg": "pg1"},
-            {"role": "心理", "content": "虽然自始至终没见过面，但那种\'被人在意\'的归属感让你彻底沦陷。", "bg": "pg1"},
-            # --- 第一选择：面对学姐的善意，你决定 ---
-            {"type": "choice", "content": "面对学姐的善意，你决定：", "bg": "pg1", "options": [
-                {"text": "【情感回应】\"学姐你对我太好了，等我面试过了，一定请你吃大餐！\"", "next": 19, "set_flag": "emotional"},
-                {"text": "【理性回馈】\"总是麻烦你真不好意思，我转红包给你吧。\"", "next": 19, "set_flag": "rational"},
-                {"text": "【保持距离】\"谢谢学姐，但我刚来学校想先专注适应，不太好意思收礼物。\"", "next": 19, "set_flag": "keep_distance"}
-            ]},
-
-            # --- 第三幕：变故 (使用 pg2.jpg 昏暗小径) ---
-            {"role": "系统", "content": "平静的日子在周五深夜被彻底撕裂。", "bg": "pg2"},
-            {"role": "系统", "content": "林舒消失了整整 24 小时。所有的消息，都像石沉大海。", "bg": "pg2"},
-            {"role": "旁白", "content": "深夜一点，手机剧烈震动。屏幕里是火车站冷清的候车厅。", "bg": "pg2"},
-            {"role": "林舒学姐", "content": "\"对不起……我爸赌博输掉了家里最后的房子，那些人现在来学校找我……\"", "bg": "pg2"},
-            {"role": "林舒学姐", "content": "\"我办了退学，就在火车站，打算去南方打工。这辈子，可能只有你对我这么好了。\"", "bg": "pg2"},
-            {"role": "旁白", "content": "你隐约听到电话那头传来车站广播：\"本次列车终点站——新城南站。\"", "bg": "pg2", "hidden_clue": "clue_3"},
-            {"role": "林舒学姐", "content": "\"学弟，忘了我吧。照顾好自己。\"", "bg": "pg2"},
-            {"role": "心理", "content": "电话那头传来压抑的抽泣声。你的热血瞬间涌上脑门。", "bg": "pg2"},
-            # --- 第二选择：紧急时刻 ---
-            {"type": "choice", "content": "【紧急时刻】学姐就在候车厅，再过五分钟火车就要开了。你会：", "bg": "pg2", "options": [
-                {"text": "【倾其所有】\"别走！差多少钱？我攒了五千块生活费，现在就转给你！\"", "next": 26, "set_flag": "all_in"},
-                {"text": "【理智底线】\"你冷静点！发个定位！我这就去报警，相信学校和警察！\"", "next": 34, "set_flag": "report"},
-                {"text": "【寻求帮助】\"学姐你别急，我认识一个反诈社团的前辈，我先帮你问问！\"", "next": 75, "set_flag": "seek_help"}
-            ]},
-
-            # --- 结局1：梦碎深渊（完全被骗）--- 索引26-33
-            {"role": "旁白", "content": "你颤抖着点击了转账。五千大洋，一瞬间消失在那个灰色的头像里。", "bg": "pg3"},
-            {"role": "系统", "content": "转账成功的提示音响起，你的心跳快得像要冲出胸腔。", "bg": "pg3"},
-            {"role": "旁白", "content": "然后，你被拉黑了。", "bg": "pg3"},
-            {"role": "真相", "content": "那个头像瞬间变灰，你发现无论怎么发消息都显示\"对方已开启好友验证\"。", "bg": "pg3"},
-            {"role": "真相", "content": "所谓的梨汤，不过是骗子花15元叫的外卖。", "bg": "pg3"},
-            {"role": "真相", "content": "所谓的学姐，根本不存在于咸师的任何学籍系统里。", "bg": "pg3"},
-            {"role": "旁白", "content": "你蹲在宿舍的角落里，久久不能动弹。", "bg": "pg3"},
-            {"type": "ending", "ending_id": "dream_shatter", "ending_name": "梦碎深渊", "ending_type": "bad",
-             "content": "那笔生活费，是你省吃俭用攒下的梦想。\n现在，它们连同那个虚构的学姐，一起消失了。\n\n—— 结局：梦碎深渊 ——\n\n💀 这是一个关于贪婪与单纯的故事。\n有时候，真正的陷阱不是别人，而是我们愿意相信的那份\"善意\"。"},
-
-            # --- 结局2：理性的胜利（报警，识破骗局）--- 索引34-42
-            {"role": "你", "content": "\"学姐你冷静点，我这就报警！\"", "bg": "pg2"},
-            {"role": "林舒学姐", "content": "\"报警？你要害死我吗！你太自私了！再见！\"", "bg": "pg2"},
-            {"role": "系统", "content": "电话那头突然传来忙音。学姐把你拉黑了。", "bg": "pg2"},
-            {"role": "旁白", "content": "但奇怪的是——你并没有损失一分钱。", "bg": "index"},
-            {"role": "旁白", "content": "第二天，你和导员一起去了派出所报案。", "bg": "index"},
-            {"role": "真相", "content": "民警告诉你，这是一个典型的\"杀猪盘\"诈骗团伙。", "bg": "index"},
-            {"role": "真相", "content": "你的及时报警，帮助警方锁定了犯罪嫌疑人。", "bg": "index"},
-            {"role": "旁白", "content": "虽然钱没丢，但你的心里还是有些不是滋味。", "bg": "index"},
-            {"type": "ending", "ending_id": "rational_victory", "ending_name": "理性的胜利", "ending_type": "good",
-             "content": "你没有被冲动冲昏头脑。\n在关键时刻，你选择了相信制度和法律。\n\n—— 结局：理性的胜利 ——\n\n🏆 恭喜你！你成功识破了一场电信诈骗。\n反诈之路漫漫，愿你始终保持这份清醒与理智。"},
-
-            # --- 结局3：暧昧陷阱（多次借钱，少量损失）--- 索引43-75
-            # 第一阶段：转2000
-            {"role": "你", "content": "\"学姐你别急，我这里还有点生活费，先给你转2000应个急。\"", "bg": "pg2"},
-            {"role": "林舒学姐", "content": "\"学弟，谢谢你……我真的没看错人。\"", "bg": "pg2"},
-            {"role": "系统", "content": "【转账2000元】", "bg": "pg2", "set_money": 2000},
-            {"role": "旁白", "content": "三天后，学姐又联系了你。", "bg": "pg1"},
-            {"role": "林舒学姐", "content": "\"学弟，我到南方了，但这边的房租要预付……能再借我1500吗？\"", "bg": "pg1"},
-            {"role": "心理", "content": "你已经转了2000了……但万一她真的需要帮助呢？", "bg": "pg1"},
-            # 第二次选择
-            {"type": "choice", "content": "学姐又要借钱，这次你会：", "bg": "pg1", "options": [
-                {"text": "【继续帮忙】\"好吧，我再转你1500。\"", "next": 50, "set_money": 1500},
-                {"text": "【委婉拒绝】\"学姐不好意思，我的生活费也不多了……\"", "next": 61}
-            ]},
-            # 第二阶段：再借1500后
-            {"role": "旁白", "content": "又过了一周，学姐说找到了工作，但需要置办工装。", "bg": "pg1"},
-            {"role": "林舒学姐", "content": "\"学弟，能再借800吗？下个月我一定还你。\"", "bg": "pg1"},
-            {"role": "心理", "content": "你已经累计转了3500了……这真的是学姐吗？", "bg": "pg1"},
-            # 第三次选择
-            {"type": "choice", "content": "这是第三次借款请求了：", "bg": "pg1", "options": [
-                {"text": "【继续信任】\"好吧，最后一次了哦。\"", "next": 54, "set_money": 800},
-                {"text": "【产生怀疑】\"学姐，我们语音视频一下吧？\"", "next": 65}
-            ]},
-            # 第三阶段：再借800
-            {"role": "系统", "content": "你转账了800元。", "bg": "pg2", "set_money": 800},
-            {"role": "系统", "content": "对方没有回应。", "bg": "pg2"},
-            {"role": "系统", "content": "你等了一天、两天、三天……", "bg": "pg2"},
-            {"role": "系统", "content": "学姐的头像彻底从你的世界里消失了。", "bg": "pg2"},
-            {"role": "真相", "content": "你最终被骗取了4300元。", "bg": "pg3"},
-            {"role": "真相", "content": "那些\"等你面试成功请你吃大餐\"的承诺，永远不会兑现了。", "bg": "pg3"},
-            {"type": "ending", "ending_id": "ambiguous_trap", "ending_name": "暧昧陷阱", "ending_type": "medium",
-             "content": "你不是没有怀疑过。\n但每一次，你都选择了\"再相信她一次\"。\n\n—— 结局：暧昧陷阱 ——\n\n💔 累计损失：4300元\n\n诈骗最可怕的地方，不是瞬间的崩塌，\n而是一点一点消磨你的警惕，\n直到你发现自己已经一无所有。"},
-
-            # 结局3的另一个分支：拒绝第二次借款
-            {"role": "旁白", "content": "学姐没有再联系你。", "bg": "pg2"},
-            {"role": "真相", "content": "那2000元就这样打了水漂。", "bg": "pg3"},
-            {"role": "真相", "content": "但至少你没有继续陷进去。", "bg": "pg3"},
-            {"type": "ending", "ending_id": "stop_loss", "ending_name": "及时止损", "ending_type": "medium",
-             "content": "你在关键时刻选择了止损。\n虽然之前损失的2000元无法追回，\n但你阻止了更大的损失。\n\n—— 结局：及时止损 ——\n\n💔 累计损失：2000元\n\n有时候，认清现实比盲目坚持更重要。"},
-
-            # 结局3的第三个分支：第三次选择产生怀疑
-            {"role": "系统", "content": "对方没有回应。", "bg": "pg2"},
-            {"role": "系统", "content": "你等了一天、两天、三天……", "bg": "pg2"},
-            {"role": "系统", "content": "学姐的头像彻底从你的世界里消失了。", "bg": "pg2"},
-            {"role": "真相", "content": "你最终被骗取了2000元。", "bg": "pg3"},
-            {"role": "真相", "content": "如果当初没有转账那第二笔就好了……", "bg": "pg3"},
-            {"type": "ending", "ending_id": "half_way", "ending_name": "半途而废", "ending_type": "medium",
-             "content": "你曾有机会全身而退，但你选择了继续相信。\n最终的损失虽然不大，但教训同样深刻。\n\n—— 结局：半途而废 ——\n\n💔 累计损失：2000元\n\n不是所有的醒悟都来得足够及时。"},
-
-            # --- 结局4：反诈先锋（协助破案）--- 索引75-85
-            {"role": "你", "content": "\"学姐你别急，我认识一个反诈社团的前辈，我先帮你问问！\"", "bg": "pg2"},
-            {"role": "旁白", "content": "你联系上了校反诈协会的周学长。", "bg": "pg1"},
-            {"role": "周学长", "content": "\"兄弟，你这99%是被骗了！这种\"网恋+求助\"的套路是经典的\"杀猪盘\"！\"", "bg": "pg1"},
-            {"role": "周学长", "content": "\"你先别打草惊蛇，继续和她聊，我们一起配合警方取证。\"", "bg": "pg1"},
-            {"role": "旁白", "content": "在周学长的指导下，你假装继续配合\"林舒学姐\"。", "bg": "pg2"},
-            {"role": "旁白", "content": "你\"深情\"地询问她的近况，并表示愿意提供帮助。", "bg": "pg2"},
-            {"role": "林舒学姐", "content": "\"学弟，你真的太好了……我爸的手术还差5000块……\"", "bg": "pg2"},
-            {"role": "旁白", "content": "你按照周学长的指导，收集了聊天记录和转账凭证。", "bg": "pg1"},
-            {"role": "旁白", "content": "一周后，警方根据你提供的线索，成功捣毁了一个电信诈骗窝点！", "bg": "index"},
-            {"role": "真相", "content": "那个所谓的\"林舒学姐\"，是一伙藏身在境外的诈骗集团成员。", "bg": "index"},
-            {"role": "真相", "content": "你的冷静和机智，帮助警方破获了一起重大案件！", "bg": "index"},
-            {"role": "旁白", "content": "咸阳市公安局对你进行了表彰。", "bg": "index"},
-            {"type": "ending", "ending_id": "anti_fraud_hero", "ending_name": "反诈先锋", "ending_type": "best",
-             "content": "你没有冲动行事，也没有袖手旁观。\n你选择了最聪明的方式：借助专业的力量。\n\n—— 结局：反诈先锋 ——\n\n🏆🏆🏆 恭喜达成最佳结局！\n\n你被授予「反诈先锋」荣誉称号！\n协警破案，社会正气！\n\n真正的英雄，不是以身犯险，\n而是在关键时刻做出最明智的选择。"},
-
-            # --- 结局5：迷雾真相（隐藏结局 - 卧底反转）--- 索引88-102
-            {"role": "你", "content": "\"学姐你别急，我认识一个反诈社团的前辈，我先帮你问问！\"", "bg": "pg2"},
-            {"role": "旁白", "content": "你联系上了校反诈协会的周学长。", "bg": "pg1"},
-            {"role": "周学长", "content": "\"哦？让我看看聊天记录……\"", "bg": "pg1"},
-            {"role": "周学长", "content": "\"等等，这个\"南门台阶\"、这个\"2月30号生日\"……\"", "bg": "pg1"},
-            {"role": "周学长", "content": "\"兄弟，你注意到这些细节了吗？这不是普通的诈骗！\"", "bg": "pg1"},
-            {"role": "旁白", "content": "你猛然想起——南门根本没有台阶，2月也没有30号！", "bg": "pg2"},
-            {"role": "旁白", "content": "这些\"破绽\"是巧合吗？还是……故意的？", "bg": "pg2"},
-            {"role": "系统", "content": "就在这时，一个电话打了进来。", "bg": "index"},
-            {"role": "神秘声音", "content": "\"同学你好，我是咸阳市公安局反诈中心的林警官。\"", "bg": "index"},
-            {"role": "林警官", "content": "\"你是个很细心的学生。我们正在进行一个专项行动。\"", "bg": "index"},
-            {"role": "林警官", "content": "\"所谓的\"林舒学姐\"，是我们专案组设计的诱饵。\"", "bg": "index"},
-            {"role": "旁白", "content": "你收集到的那些线索，正是我们考验的一部分。", "bg": "index"},
-            {"role": "林警官", "content": "\"你在诱惑面前保持了距离，在恐慌中发现了破绽。\"", "bg": "index"},
-            {"role": "林警官", "content": "\"恭喜你通过了测试。你拥有成为反诈专员潜力！\"", "bg": "index"},
-            {"role": "真相", "content": "你以为的\"杀猪盘\"，其实是一场精心设计的反诈演练。", "bg": "pg3"},
-            {"role": "真相", "content": "那些\"破绽\"，是林警官故意留下的考验。", "bg": "pg3"},
-            {"type": "ending", "ending_id": "truth_revealed", "ending_name": "迷雾真相", "ending_type": "hidden",
-             "content": "你以为的骗局，其实是场考试。\n\n—— 隐藏结局：迷雾真相 ——\n\n🌟🌟🌟 恭喜达成隐藏结局！\n\n你被授予「反诈潜力股」荣誉称号！\n\n在信息爆炸的时代，\n最稀缺的不是信任，而是分辨真假的智慧。\n\n你证明了——你既有善良的心，也有洞察的双眼。"}
-        ]
+        # 默认脚本为空，选择章节时加载
+        self.script = []
 
         self.idx = 0
+        
+        # 记录玩家选择历史，用于回退功能
+        self.choice_history = []
         self.canvas = tk.Canvas(self.root, width=self.sw, height=self.sh, bg="#0f0e17", highlightthickness=0)
         self.canvas.pack()
         self.canvas.bind("<Button-1>", self.next_scene)
 
+        self.effects_manager = EffectsManager(self.canvas, self.root, self.sw, self.sh)
+        self.effects_manager.start()
+
         self.render_menu()
 
     def load_assets(self):
-        """预加载并缩放所有背景图"""
+        """预加载并缩放所有背景图和人物立绘（等比例缩放）"""
         self.images = {}
         paths = {
-            "index": "assets/index.jpg",
-            "pg1": "assets/pg1.jpg",
-            "pg2": "assets/pg2.jpg",
-            "pg3": "assets/pg3.jpg"
+            # 通用背景
+            "index": "assets/first/index.jpg",
+            "pg1": "assets/first/pg1.jpg",
+            "pg2": "assets/first/pg2.jpg",
+            "pg3": "assets/first/pg3.jpg",
+            "pg4": "assets/first/pg4.jpg",
+            "pg5": "assets/first/pg5.jpg",
+            "pg6": "assets/first/pg6.jpg",
+            "playground": "assets/first/playground.png",
+            "wangba": "assets/first/网吧.png",
+            "canteen": "assets/first/食堂.jpg",
+            "counselor_office": "assets/first/辅导员办公室.jpg",
+            "security_office": "assets/first/保卫处场景.jpg",
+            # chapter1 背景
+            "cafe": "assets/first/pg4.jpg",
+            "bedroom": "assets/first/pg5.jpg",
+            "campus": "assets/first/pg6.jpg",
+            # chapter3 背景
+            "dormitory": "assets/first/pg5.jpg",
+            "classroom": "assets/first/pg2.jpg"
         }
         for key, path in paths.items():
             try:
@@ -241,57 +123,147 @@ class AntiFraudGame:
                 self.images[key] = ImageTk.PhotoImage(img)
             except Exception as e:
                 print(f"无法加载图片 {path}: {e}")
-                # 如果加载失败，创建一个纯色占位图
                 placeholder = Image.new('RGB', (self.sw, self.sh), color='#1a1c2c')
                 self.images[key] = ImageTk.PhotoImage(placeholder)
+        
+        self.characters = {}
+        self.character_info = {}
+        char_paths = {
+            "linshu1": "assets/first/character/girl1.png",
+            "linshu2": "assets/first/character/girl2.png",
+            "linshu3": "assets/first/character/girl3.png",
+            "magor": "assets/first/character/magor.png",
+            "magor2": "assets/first/character/magor2.png",
+            "polic": "assets/first/character/polic.png",
+            "luren_jia": "assets/first/character/路人甲.png",
+            "luren_yi": "assets/first/character/路人乙.png",
+            "fudaoyuan": "assets/first/character/辅导员.png",
+            "xiaxia": "assets/first/character/小夏.png",
+            "laodan": "assets/first/character/老蛋.png",
+            "xiaogao": "assets/first/character/小高.png",
+            "security_teacher": "assets/first/character/保卫处老师.png"
+        }
+        target_height = int(self.sh * 0.42)
+        for key, path in char_paths.items():
+            try:
+                img = Image.open(resource_path(path))
+                original_width, original_height = img.size
+                ratio = original_width / original_height
+                new_width = int(target_height * ratio)
+                img = img.resize((new_width, target_height), Image.Resampling.LANCZOS)
+                self.characters[key] = ImageTk.PhotoImage(img)
+                self.character_info[key] = {"width": new_width, "height": target_height}
+            except Exception as e:
+                print(f"无法加载人物图片 {path}: {e}")
+                new_width = int(target_height * 0.6)
+                placeholder = Image.new('RGBA', (new_width, target_height), color=(45, 52, 54, 128))
+                self.characters[key] = ImageTk.PhotoImage(placeholder)
+                self.character_info[key] = {"width": new_width, "height": target_height}
+        
+        self.linshu_index = 0
+        self.linshu_images = ["linshu1", "linshu2", "linshu3"]
+        
+        self.role_to_character = {
+            "林舒学姐": "linshu",
+            "林警官": "polic",
+            "民警": "magor",
+            "周学长": "magor2",
+            "神秘声音": "polic",
+            "室友A": "luren_jia",
+            "室友B": "luren_yi",
+            "辅导员": "fudaoyuan",
+            "生科院学生": "luren_yi",
+            "同学": "luren_jia",
+            "小夏": "xiaxia",
+            "老蛋": "laodan",
+            "小高": "xiaogao",
+            "保卫处老师": "security_teacher",
+            "你": "xiaxia",
+            "旁白": None,
+            "心理": None,
+            "系统": None,
+            "真相": None
+        }
+
+    def _load_achievements_config(self):
+        """加载成就配置文件"""
+        try:
+            config_path = resource_path("achievements_config.json")
+            with open(config_path, 'r', encoding='utf-8') as f:
+                return json.load(f)
+        except Exception as e:
+            print(f"加载成就配置失败: {e}")
+            return {"achievements": []}
+
+    def _check_all_achievements(self):
+        """检查是否解锁了所有结局成就，如果是则解锁特殊成就"""
+        # 获取所有非特殊成就
+        all_ending_achievements = [
+            a.get("id") for a in self.achievements_config.get("achievements", [])
+            if a.get("chapter") != "all"
+        ]
+        
+        # 检查是否全部解锁
+        unlocked = self.state_manager.get_all_unlocked_achievements()
+        all_unlocked = all(achievement_id in unlocked for achievement_id in all_ending_achievements)
+        
+        if all_unlocked:
+            # 解锁特殊成就
+            self.state_manager.unlock_achievement("chapter_all_collector")
 
     def init_bgm(self):
         """初始化并循环播放背景音乐"""
-        try:
-            pygame.mixer.init()
-            pygame.mixer.music.load(resource_path("music/The Search - Richard Harvey.mp3"))
-            pygame.mixer.music.set_volume(self.bgm_volume)
-            pygame.mixer.music.play(-1)  # -1 表示循环播放
-        except Exception as e:
-            print(f"无法播放背景音乐: {e}")
-
-    def load_bgm_volume(self):
-        """从配置文件加载BGM音量"""
-        try:
-            with open(self.settings_file, 'r', encoding='utf-8') as f:
-                settings = json.load(f)
-                return settings.get("game_settings", {}).get("bgm_volume", 0.5)
-        except Exception as e:
-            print(f"无法读取音量设置: {e}")
-            return 0.5
-
-    def save_bgm_volume(self):
-        """保存BGM音量到配置文件"""
-        try:
-            # 读取现有配置
-            settings = {}
-            try:
-                with open(self.settings_file, 'r', encoding='utf-8') as f:
-                    settings = json.load(f)
-            except:
-                pass
-
-            # 更新音量设置
-            if "game_settings" not in settings:
-                settings["game_settings"] = {}
-            settings["game_settings"]["bgm_volume"] = self.bgm_volume
-
-            # 写入配置文件
-            with open(self.settings_file, 'w', encoding='utf-8') as f:
-                json.dump(settings, f, indent=2, ensure_ascii=False)
-        except Exception as e:
-            print(f"无法保存音量设置: {e}")
+        self.audio_manager.init_bgm("music/The Search - Richard Harvey.mp3")
 
     def set_bgm_volume(self, volume):
         """设置BGM音量"""
-        self.bgm_volume = volume
-        pygame.mixer.music.set_volume(volume)
-        self.save_bgm_volume()  # 保存到配置文件
+        self.audio_manager.set_volume(volume)
+
+    def load_bgm_volume(self):
+        """从配置文件加载BGM音量"""
+        return self.audio_manager.get_volume()
+
+    def save_bgm_volume(self):
+        """保存BGM音量到配置文件"""
+        pass  # 已经在 AudioManager 中处理
+
+    def load_auto_play_delay(self):
+        """从 settings.json 加载自动播放延迟"""
+        try:
+            with open('settings.json', 'r', encoding='utf-8') as f:
+                settings = json.load(f)
+                return settings.get('game_settings', {}).get('auto_play_delay', 2000)
+        except:
+            return 2000
+
+    def save_auto_play_delay(self):
+        """保存自动播放延迟到 settings.json"""
+        try:
+            with open('settings.json', 'r', encoding='utf-8') as f:
+                settings = json.load(f)
+                if 'game_settings' not in settings:
+                    settings['game_settings'] = {}
+                settings['game_settings']['auto_play_delay'] = self.auto_play_delay
+            with open('settings.json', 'w', encoding='utf-8') as f:
+                json.dump(settings, f, ensure_ascii=False, indent=2)
+        except Exception as e:
+            print(f"保存自动播放延迟失败: {e}")
+
+    def unlock_next_chapter(self):
+        """解锁下一章节"""
+        self.chapter_manager.unlock_next_chapter(self.current_chapter)
+
+    def select_chapter(self, chapter_id):
+        """选择章节开始游戏"""
+        if not self.chapter_manager.is_chapter_unlocked(chapter_id):
+            messagebox.showwarning("提示", "该章节尚未解锁，请先完成前一章！")
+            return
+        self.current_chapter = chapter_id
+        self.script = self.chapter_manager.get_chapter_script(chapter_id)
+        if not self.script:
+            messagebox.showwarning("提示", "章节脚本加载失败！")
+            return
+        self.start_game()
 
     def save_game(self):
         # 清除之前的提示
@@ -306,28 +278,18 @@ class AntiFraudGame:
         self.canvas.create_window(self.sw - 80, self.sh - 40, window=self.save_hint_label)
 
         def do_save():
-            try:
-                save_data = {
-                    "idx": self.idx,
-                    "flags": list(self.flags),
-                    "clues": self.clues_collected,
-                    "money_lost": self.money_lost
-                }
-                with open(self.save_file, 'w', encoding='utf-8') as f:
-                    json.dump(save_data, f)
+            success = self.state_manager.save_to_file(self.save_file, self.idx, self.current_chapter)
+            
+            # 销毁保存中提示
+            self.save_hint_label.destroy()
 
-                # 销毁保存中提示
-                self.save_hint_label.destroy()
-
+            if success:
                 # 显示保存成功
                 self.save_success_label = tk.Label(self.root, text="✓ 保存成功", font=("微软雅黑", 12),
                                                    bg="#444", fg="white", padx=10, pady=5)
                 self.canvas.create_window(self.sw - 80, self.sh - 40, window=self.save_success_label)
-
-                # 3秒后自动消失
                 self.root.after(3000, lambda: self.save_success_label.destroy() if hasattr(self, 'save_success_label') else None)
-            except Exception as e:
-                self.save_hint_label.destroy()
+            else:
                 self.save_fail_label = tk.Label(self.root, text="✗ 保存失败", font=("微软雅黑", 12),
                                                 bg="#ff4757", fg="white", padx=10, pady=5)
                 self.canvas.create_window(self.sw - 80, self.sh - 40, window=self.save_fail_label)
@@ -337,24 +299,31 @@ class AntiFraudGame:
         self.root.after(100, do_save)
 
     def load_game(self):
-        if os.path.exists(self.save_file):
-            with open(self.save_file, 'r', encoding='utf-8') as f:
-                data = json.load(f)
-                self.idx = data.get("idx", 0)
-                self.flags = set(data.get("flags", []))
-                self.clues_collected = data.get("clues", [])
-                self.money_lost = data.get("money_lost", 0)
-            self.auto_play = False
-            if self.auto_play_id:
-                self.root.after_cancel(self.auto_play_id)
-                self.auto_play_id = None
-            self.render_frame()
-        else:
-            messagebox.showwarning("提示", "未找到存档记录。")
+        save_data = self.state_manager.load_from_file(self.save_file)
+        if save_data is None:
+            messagebox.showwarning("提示", "还没有进行过游戏！")
+            return
+        
+        chapter_id = save_data.get("current_chapter", "chapter1")
+        
+        # 加载章节脚本
+        self.current_chapter = chapter_id
+        self.script = self.chapter_manager.get_chapter_script(chapter_id)
+        if not self.script:
+            messagebox.showwarning("提示", "章节脚本加载失败！")
+            return
+        
+        self.idx = save_data.get("idx", 0)
+        self.auto_play = False
+        if self.auto_play_id:
+            self.root.after_cancel(self.auto_play_id)
+            self.auto_play_id = None
+        # 清空选择历史（因为存档中没有保存历史记录）
+        self.choice_history = []
+        self.render_frame()
 
     def render_menu(self):
         self.idx = -2
-        # 停止自动播放
         if self.auto_play_id:
             self.root.after_cancel(self.auto_play_id)
             self.auto_play_id = None
@@ -362,35 +331,333 @@ class AntiFraudGame:
         self.clear_all_widgets()
         self.canvas.delete("all")
 
-        # 菜单背景使用 index.jpg
+        self.effects_manager.clear_all()
+
         self.canvas.create_image(0, 0, image=self.images["index"], anchor="nw")
 
-        # 黑色半透明遮罩让文字更清晰
-        self.canvas.create_rectangle(0, 0, self.sw, self.sh, fill="black", stipple="gray50")
+        self.canvas.create_rectangle(0, 0, self.sw, self.sh, fill="#1a1a2e", stipple="gray50")
 
-        self.canvas.create_text(self.sw / 2, self.sh * 0.3, text="咸师反诈迷雾", fill="#ff8906",
-                                font=("黑体", 80, "bold"))
+        self.effects_manager.create_floating_particles(count=25, color="#ff8906")
 
-        btn_y = 0.5
+        # 标题区域
+        self.canvas.create_text(self.sw / 2, self.sh * 0.25, text="咸师反诈迷雾",
+                                fill="#ff4757", font=("黑体", 64, "bold"))
+        self.canvas.create_text(self.sw / 2, self.sh * 0.32, text="—— 反诈教育互动游戏 ——",
+                                fill="#fff", font=("微软雅黑", 22))
+
+        # 警示标语
+        self.canvas.create_text(self.sw / 2, self.sh * 0.38,
+                                text="提高警惕 · 认清骗局 · 守护财产",
+                                fill="#ff8906", font=("微软雅黑", 18))
+
+        # 按钮区域 - 采用警方警示风格
+        btn_y = 0.50
         buttons = [
-            ("开启新演练", self.start_game),
-            ("继续上次演练", self.load_game),
+            ("开始演练", self.render_chapter_select),
+            ("继续上次", self.load_game),
+            ("成就系统", self.render_achievements),
             ("游戏设置", self.render_settings),
-            ("安全退出游戏", self.quit_game)
+            ("退出游戏", self.quit_game)
         ]
 
-        for text, cmd in buttons:
-            btn = tk.Label(self.root, text=text, font=("黑体", 20), bg="#2d3436", fg="white", padx=50, pady=15,
-                           cursor="hand2", width=20)
+        for i, (text, cmd) in enumerate(buttons):
+            # 按钮配色方案 - 反诈警示风格
+            if i == 0:
+                # 开始按钮 - 红色警示
+                normal_bg = "#c0392b"
+                hover_bg = "#e74c3c"
+                border_color = "#ff6b6b"
+            else:
+                # 其他按钮 - 深色沉稳
+                normal_bg = "#2d3436"
+                hover_bg = "#3d4446"
+                border_color = "#636e72"
+
+            # 创建按钮 - 简洁矩形样式
+            btn = tk.Label(self.root, text=text, font=("黑体", 22, "bold"),
+                           bg=normal_bg, fg="white",
+                           padx=60, pady=15,
+                           cursor="hand2",
+                           bd=2, relief="raised",
+                           highlightbackground=border_color,
+                           highlightthickness=2)
+
             btn.bind("<Button-1>", lambda e, c=cmd: c())
-            btn.bind("<Enter>", lambda e, b=btn: b.config(bg="#ff8906"))
-            btn.bind("<Leave>", lambda e, b=btn: b.config(bg="#2d3436"))
+            btn.bind("<Enter>", lambda e, b=btn, h=hover_bg: b.config(bg=h))
+            btn.bind("<Leave>", lambda e, b=btn, n=normal_bg: b.config(bg=n))
+
             self.canvas.create_window(self.sw / 2, self.sh * btn_y, window=btn)
-            btn_y += 0.12
+            btn_y += 0.09
+
+        # 底部反诈提示
+        self.canvas.create_text(self.sw / 2, self.sh * 0.92,
+                                text="⚠️ 如遇诈骗请立即拨打 96110 ⚠️",
+                                fill="#ff4757", font=("微软雅黑", 18))
+        self.canvas.create_text(self.sw / 2, self.sh * 0.96,
+                                text="咸阳师范学院 · 咸阳市公安局反诈中心 出品",
+                                fill="#71717a", font=("微软雅黑", 14))
+
+    def render_chapter_select(self):
+        """渲染章节选择页面"""
+        self.idx = -2
+        if self.auto_play_id:
+            self.root.after_cancel(self.auto_play_id)
+            self.auto_play_id = None
+        self.auto_play = False
+        self.clear_all_widgets()
+        self.canvas.delete("all")
+
+        self.effects_manager.clear_all()
+
+        self.canvas.create_image(0, 0, image=self.images["index"], anchor="nw")
+
+        self.canvas.create_rectangle(0, 0, self.sw, self.sh, fill="#1a1a2e", stipple="gray50")
+
+        self.effects_manager.create_floating_particles(count=20, color="#ff4757")
+
+        # 标题区域
+        self.canvas.create_text(self.sw / 2, self.sh * 0.15, text="章节选择",
+                                fill="#ff4757", font=("黑体", 56, "bold"))
+        self.canvas.create_text(self.sw / 2, self.sh * 0.21, text="选择你想体验的反诈剧情",
+                                fill="#fff", font=("微软雅黑", 20))
+
+        # 横向排列章节卡片
+        chapters = self.chapter_manager.chapters
+        total_chapters = len(chapters)
+        start_x = 0.12  # 起始位置
+        spacing = (1 - start_x * 2) / total_chapters  # 每个卡片的宽度
+
+        for i, chapter in enumerate(chapters):
+            if chapter["unlocked"]:
+                btn_text = f"{chapter['icon']}\n{chapter['name']}\n{chapter['description']}"
+                bg_color = "#2d3436"
+                fg_color = "white"
+                cursor = "hand2"
+                cmd = lambda c=chapter["id"]: self.select_chapter(c)
+            else:
+                btn_text = f"🔒\n{chapter['name']}\n尚未解锁"
+                bg_color = "#1a1a2e"
+                fg_color = "#666"
+                cursor = "arrow"
+                cmd = lambda: None
+
+            # 计算卡片位置（横向均匀分布）
+            card_x = start_x + i * spacing + spacing / 2
+
+            # 创建章节卡片（紧凑设计）
+            card = tk.Label(self.root, text=btn_text, font=("微软雅黑", 16, "bold"),
+                            bg=bg_color, fg=fg_color,
+                            padx=25, pady=20,
+                            cursor=cursor,
+                            justify="center",
+                            bd=2, relief="raised",
+                            highlightbackground="#ff4757" if chapter["unlocked"] else "#333",
+                            highlightthickness=1)
+
+            card.bind("<Button-1>", lambda e, c=cmd: c())
+            if chapter["unlocked"]:
+                card.bind("<Enter>", lambda e, b=card: b.config(bg="#c0392b"))
+                card.bind("<Leave>", lambda e, b=card: b.config(bg="#2d3436"))
+
+            self.canvas.create_window(self.sw * card_x, self.sh * 0.5, window=card)
+
+        # 章节进度提示
+        unlocked_count = self.chapter_manager.get_unlocked_count()
+        total_count = self.chapter_manager.get_total_chapters()
+        self.canvas.create_text(self.sw / 2, self.sh * 0.72,
+                                text=f"📊 已解锁章节: {unlocked_count}/{total_count}",
+                                fill="#ff8906", font=("微软雅黑", 18))
+
+        # 返回按钮
+        back_frame = tk.Frame(self.root, bg="#1a2744", bd=2, relief="groove",
+                              highlightbackground="#00d4ff", highlightthickness=1)
+        back_btn = tk.Label(back_frame, text="🔙 返回主菜单", font=("微软雅黑", 18, "bold"),
+                            bg="#1a2744", fg="#fff", padx=40, pady=15, cursor="hand2")
+        back_btn.pack()
+        back_btn.bind("<Button-1>", lambda e: self.render_menu())
+        back_btn.bind("<Enter>", lambda e, b=back_btn, f=back_frame: [b.config(bg="#00d4ff", fg="#0a192f"),
+                                                                      f.config(bg="#00d4ff")])
+        back_btn.bind("<Leave>",
+                      lambda e, b=back_btn, f=back_frame: [b.config(bg="#1a2744", fg="#fff"), f.config(bg="#1a2744")])
+        self.canvas.create_window(self.sw / 2, self.sh * 0.88, window=back_frame)
+
+    def render_achievements(self):
+        """渲染成就展示页面 - 带滚动功能"""
+        self.idx = -2
+        if self.auto_play_id:
+            self.root.after_cancel(self.auto_play_id)
+        self.auto_play = False
+        self.clear_all_widgets()
+        self.canvas.delete("all")
+
+        self.effects_manager.clear_all()
+
+        # 绘制背景
+        self.canvas.create_image(0, 0, image=self.images["index"], anchor="nw")
+        self.canvas.create_rectangle(0, 0, self.sw, self.sh, fill="#1a1a2e", stipple="gray50")
+        self.effects_manager.create_floating_particles(count=15, color="#ffd700")
+
+        # 标题区域（固定）
+        self.canvas.create_text(self.sw / 2, self.sh * 0.06, text="🏆 成就系统",
+                                fill="#ffd700", font=("黑体", 48, "bold"))
+
+        # 统计信息（固定）
+        unlocked_count = len(self.state_manager.get_all_unlocked_achievements())
+        total_count = len([a for a in self.achievements_config.get("achievements", []) if a.get("chapter") != "all"])
+        self.canvas.create_text(self.sw / 2, self.sh * 0.11,
+                                text=f"已解锁成就: {unlocked_count}/{total_count}",
+                                fill="#fff", font=("微软雅黑", 18))
+
+        # 返回按钮（固定在底部）
+        back_frame = tk.Frame(self.root, bg="#1a2744", bd=2, relief="groove",
+                              highlightbackground="#00d4ff", highlightthickness=1)
+        back_btn = tk.Label(back_frame, text="🔙 返回主菜单", font=("微软雅黑", 16, "bold"),
+                            bg="#1a2744", fg="#fff", padx=35, pady=12, cursor="hand2")
+        back_btn.pack()
+        back_btn.bind("<Button-1>", lambda e: self.render_menu())
+        back_btn.bind("<Enter>", lambda e, b=back_btn, f=back_frame: [b.config(bg="#00d4ff", fg="#0a192f"),
+                                                                      f.config(bg="#00d4ff")])
+        back_btn.bind("<Leave>",
+                      lambda e, b=back_btn, f=back_frame: [b.config(bg="#1a2744", fg="#fff"), f.config(bg="#1a2744")])
+        self.canvas.create_window(self.sw / 2, self.sh * 0.95, window=back_frame)
+
+        # 成就卡片滚动区域
+        scroll_area_top = int(self.sh * 0.15)
+        scroll_area_bottom = int(self.sh * 0.88)
+        scroll_area_height = scroll_area_bottom - scroll_area_top
+
+        # 绘制半透明背景遮罩
+        self.canvas.create_rectangle(0, scroll_area_top, self.sw, scroll_area_bottom,
+                                     fill="#000000", stipple="gray50")  # 50%透明的黑色背景
+
+        # 创建滚动Canvas（背景与主界面一致）
+        scroll_canvas = tk.Canvas(self.root, highlightthickness=0, bd=0, bg="#0f0e17")
+        scroll_canvas.place(x=0, y=scroll_area_top, width=self.sw, height=scroll_area_height)
+
+        # 内部容器Frame（背景与主界面一致，让半透明遮罩生效）
+        inner_frame = tk.Frame(scroll_canvas, bg="#0f0e17")
+
+        # 滚动条（设置为半透明外观）
+        scrollbar = tk.Scrollbar(self.root, orient="vertical", command=scroll_canvas.yview,
+                                troughcolor="#000000", bg="#1a1a2e")
+        scrollbar.place(x=self.sw - 20, y=scroll_area_top, height=scroll_area_height)
+
+        # 配置滚动
+        scroll_canvas.configure(yscrollcommand=scrollbar.set)
+        scroll_canvas.create_window((0, 0), window=inner_frame, anchor="nw", tags="inner_frame")
+
+        # 按章节分组展示成就
+        achievements = self.achievements_config.get("achievements", [])
+        chapters = ["chapter1", "chapter2", "chapter3", "chapter4", "all"]
+        chapter_names = {
+            "chapter1": "第一章：深渊之恋",
+            "chapter2": "第二章：赌局陷阱",
+            "chapter3": "第三章：校园贷危机",
+            "chapter4": "第四章：求职陷阱",
+            "all": "特殊成就"
+        }
+
+        CARDS_PER_ROW = 4
+        CARD_WIDTH = int(self.sw * 0.20)
+        CARD_HEIGHT = int(self.sh * 0.11)
+        GAP_X = int(self.sw * 0.02)
+        GAP_Y = int(self.sh * 0.02)
+        SECTION_GAP = int(self.sh * 0.03)
+
+        for chapter in chapters:
+            chapter_achievements = [a for a in achievements if a.get("chapter") == chapter]
+            if not chapter_achievements:
+                continue
+
+            # 显示章节标题
+            tk.Label(inner_frame, text=chapter_names.get(chapter, chapter),
+                     bg="#0f0e17", fg="#ff8906",
+                     font=("微软雅黑", 16, "bold")).pack(pady=(15, 5))
+
+            num_cards = len(chapter_achievements)
+
+            # 创建卡片容器（背景与主界面一致）
+            cards_frame = tk.Frame(inner_frame, bg="#0f0e17")
+            cards_frame.pack(fill=tk.X, pady=(0, SECTION_GAP))
+
+            for idx, achievement in enumerate(chapter_achievements):
+                achievement_id = achievement.get("id")
+                is_unlocked = self.state_manager.is_achievement_unlocked(achievement_id)
+
+                # 成就卡片背景色
+                if is_unlocked:
+                    category = achievement.get("category", "normal")
+                    if category == "bad":
+                        bg_color = "#5d2929"
+                        border_color = "#ff6b6b"
+                    elif category == "good":
+                        bg_color = "#2d5a27"
+                        border_color = "#2ed573"
+                    elif category == "perfect":
+                        bg_color = "#5a4a1a"
+                        border_color = "#ffd700"
+                    elif category == "special":
+                        bg_color = "#4a3a6a"
+                        border_color = "#a855f7"
+                    else:
+                        bg_color = "#2d3436"
+                        border_color = "#636e72"
+                    text_color = "#ffffff"
+                else:
+                    bg_color = "#2a2a3e"  # 较浅的深色背景
+                    border_color = "#4a4a5e"
+                    text_color = "#666666"
+
+                # 创建成就卡片
+                card_frame = tk.Frame(cards_frame, bg=border_color, bd=2, relief="solid")
+                card_frame.pack_propagate(False)
+                card_frame.configure(width=CARD_WIDTH, height=CARD_HEIGHT)
+
+                card_content = tk.Frame(card_frame, bg=bg_color)
+                card_content.pack(fill=tk.BOTH, expand=True, padx=3, pady=3)
+
+                icon_text = achievement.get("icon", "") if is_unlocked else ""
+                icon_label = tk.Label(card_content, text=icon_text, font=("微软雅黑", 24),
+                                      bg=bg_color, fg=text_color)
+                icon_label.pack(side=tk.LEFT, padx=8)
+
+                info_frame = tk.Frame(card_content, bg=bg_color)
+                info_frame.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+
+                name_label = tk.Label(info_frame, text=achievement.get("name", "未知成就"),
+                                      font=("微软雅黑", 10, "bold"),
+                                      bg=bg_color, fg=text_color, anchor="w")
+                name_label.pack(fill=tk.X, pady=(5, 2))
+
+                desc_label = tk.Label(info_frame, text=achievement.get("description", ""),
+                                      font=("微软雅黑", 8),
+                                      bg=bg_color, fg=text_color, anchor="w", wraplength=CARD_WIDTH - 80,
+                                      justify="left")
+                desc_label.pack(fill=tk.X)
+
+                # 布局卡片（每4个一行）
+                col = idx % CARDS_PER_ROW
+                card_frame.grid(row=idx // CARDS_PER_ROW, column=col, padx=(GAP_X if col > 0 else 0), pady=GAP_Y,
+                                sticky="ew")
+
+            # 更新卡片容器的网格列权重
+            for i in range(CARDS_PER_ROW):
+                cards_frame.grid_columnconfigure(i, weight=1)
+
+        # 更新滚动区域
+        inner_frame.update_idletasks()
+        scroll_canvas.configure(scrollregion=scroll_canvas.bbox("all"))
+
+        # 鼠标滚轮事件
+        def _on_mousewheel(event):
+            scroll_canvas.yview_scroll(int(-1 * (event.delta / 120)), "units")
+
+        scroll_canvas.bind_all("<MouseWheel>", _on_mousewheel)
 
     def render_frame(self):
         self.clear_all_widgets()
         self.canvas.delete("all")
+        self.effects_manager.clear_all()
 
         if self.idx == -1 or self.idx >= len(self.script):
             self.render_menu()
@@ -398,25 +665,43 @@ class AntiFraudGame:
 
         node = self.script[self.idx]
 
-        # 检查是否有隐藏线索
+        # 处理隐藏线索
         if "hidden_clue" in node:
-            self.clues_collected.append(node["hidden_clue"])
+            clue_id = node["hidden_clue"]
+            if self.state_manager.add_clue(clue_id):
+                self.effects_manager.create_clue_particles(self.sw // 2, self.sh // 2)
 
-        # 检查是否有设置金额
+        # 处理金钱变化
         if "set_money" in node:
-            self.money_lost += node["set_money"]
+            self.state_manager.add_money(node["set_money"])
+            if node["set_money"] < 0:
+                self.effects_manager.create_alert_particles(self.sw // 2, self.sh // 2)
 
-        # 检查是否是结局节点
+        # 处理信任值和怀疑值变化
+        if "effect" in node:
+            effect = node["effect"]
+            if "trust" in effect:
+                self.update_trust_with_animation(effect["trust"])
+            if "suspicion" in effect:
+                self.update_suspicion_with_animation(effect["suspicion"])
+            if "set_flag" in effect:
+                self.state_manager.add_flag(effect["set_flag"])
+
         if node.get("type") == "ending":
-            self.current_ending = node.get("ending_id")
+            self.state_manager.current_ending = node.get("ending_id")
             self.render_ending(node)
             return
 
-        # --- 核心：根据剧情节点渲染对应的背景图 ---
         bg_key = node.get("bg", "index")
         self.canvas.create_image(0, 0, image=self.images[bg_key], anchor="nw")
 
-        # 渲染顶部控制条
+        if bg_key == "pg1":
+            self.effects_manager.create_floating_particles(count=20, color="#ffffff")
+            self.effects_manager.draw_light_ray(self.sw * 0.3, self.sh * 0.1, intensity=0.15)
+            self.effects_manager.draw_light_ray(self.sw * 0.7, self.sh * 0.15, intensity=0.12)
+        elif bg_key == "pg2":
+            self.effects_manager.create_floating_particles(count=25, color="#ffff99")
+
         self.render_control_bar()
 
         if node.get("type") == "choice":
@@ -424,23 +709,115 @@ class AntiFraudGame:
             if self.auto_play_id:
                 self.root.after_cancel(self.auto_play_id)
                 self.auto_play_id = None
-            # 选择框：显示问题文本和选项按钮，不显示对话框
-            self.canvas.create_text(self.sw / 2, self.sh * 0.2, text=node["content"], fill="white",
-                                    font=("微软雅黑", 24, "bold"), width=self.sw - 200, justify="center")
-            for i, opt in enumerate(node["options"]):
-                # 检查选项是否有条件限制
+
+            # 添加渐变背景遮罩，让选择更突出
+            self.canvas.create_rectangle(0, 0, self.sw, self.sh, fill="#0f0e17", stipple="gray50")
+
+            # 显示选择提示图标
+            self.canvas.create_text(self.sw / 2, self.sh * 0.08, text="🤔 请做出选择", fill="#ff8906",
+                                    font=("微软雅黑", 20, "bold"))
+
+            # 显示问题文本（带精美边框和背景）
+            self.canvas.create_rectangle(self.sw * 0.08, self.sh * 0.12, self.sw * 0.92, self.sh * 0.30,
+                                         fill="#1a1a2e", outline="#ff8906", width=4)
+            # 添加上下装饰线
+            self.canvas.create_line(self.sw * 0.12, self.sh * 0.15, self.sw * 0.88, self.sh * 0.15,
+                                    fill="#ff8906", width=2)
+            self.canvas.create_line(self.sw * 0.12, self.sh * 0.27, self.sw * 0.88, self.sh * 0.27,
+                                    fill="#ff8906", width=2)
+
+            self.canvas.create_text(self.sw / 2, self.sh * 0.21, text=node["content"], fill="#ffffff",
+                                    font=("微软雅黑", 28, "bold"), width=self.sw - 200, justify="center")
+
+            # 渲染选项按钮（美化版本）
+            valid_options = []
+            for opt in node["options"]:
+                # 检查条件（如果有）
                 if "condition" in opt:
                     cond = opt["condition"]
-                    if "flag" in cond and cond["flag"] not in self.flags:
+                    if "trust_min" in cond and self.state_manager.trust_value < cond["trust_min"]:
                         continue
-                btn_w = int(self.sw * 0.6)
-                btn = tk.Label(self.root, text=opt["text"], font=("微软雅黑", 18), bg="#2d3436", fg="white",
-                               padx=20, pady=20, wraplength=btn_w - 50, justify="center", cursor="hand2")
+                    if "suspicion_min" in cond and self.state_manager.suspicion_value < cond["suspicion_min"]:
+                        continue
+                    if "flag" in cond and not self.state_manager.has_flag(cond["flag"]):
+                        continue
+                    if "flag_not" in cond and self.state_manager.has_flag(cond["flag_not"]):
+                        continue
+                valid_options.append(opt)
+
+            option_count = len(valid_options)
+
+            for i, opt in enumerate(valid_options):
+                btn_w = int(self.sw * 0.55)
+
+                # 创建按钮容器（模拟渐变边框效果）
+                btn_frame = tk.Frame(self.root, bg="#ff8906", bd=0)
+
+                # 选项序号标签
+                option_num = chr(65 + i)  # A, B, C, D...
+                num_label = tk.Label(btn_frame, text=f"{option_num}", font=("Arial Black", 24, "bold"),
+                                     bg="#ff8906", fg="#1a1a2e", padx=15, pady=10)
+                num_label.pack(side="left", fill="y")
+
+                # 创建按钮本身
+                btn = tk.Label(btn_frame, text=opt["text"], font=("微软雅黑", 22, "bold"),
+                               bg="#2d3436", fg="#ffffff",
+                               padx=25, pady=22, wraplength=btn_w - 120,
+                               justify="left", cursor="hand2",
+                               bd=0, relief="flat")
+
+                # 按钮悬停效果 - 使用工厂函数解决闭包问题
+                def create_hover_handlers(button, frame, num_lbl):
+                    def on_enter(event):
+                        button.config(bg="#ff8906", fg="#0a192f")
+                        frame.config(bg="#ffa500")
+                        num_lbl.config(bg="#ffa500", fg="#ffffff")
+
+                    def on_leave(event):
+                        button.config(bg="#2d3436", fg="#ffffff")
+                        frame.config(bg="#ff8906")
+                        num_lbl.config(bg="#ff8906", fg="#1a1a2e")
+
+                    return on_enter, on_leave
+
+                enter_handler, leave_handler = create_hover_handlers(btn, btn_frame, num_label)
+
                 btn.bind("<Button-1>", lambda e, o=opt: self.go_to(o["next"], o))
-                btn.bind("<Enter>", lambda e, b=btn: b.config(bg="#ff8906"))
-                btn.bind("<Leave>", lambda e, b=btn: b.config(bg="#2d3436"))
-                self.canvas.create_window(self.sw / 2, self.sh * 0.45 + i * 150, window=btn, width=btn_w)
+                btn.bind("<Enter>", enter_handler)
+                btn.bind("<Leave>", leave_handler)
+
+                btn.pack(side="left", fill="both", expand=True)
+
+                # 计算选项位置，均匀分布（从下往上）
+                start_y = self.sh * 0.85
+                spacing = (self.sh * 0.5) / (option_count + 1)
+                y_pos = start_y - (i + 1) * spacing
+
+                self.canvas.create_window(self.sw / 2, y_pos, window=btn_frame, width=btn_w)
+
+            # 底部提示
+            self.canvas.create_text(self.sw / 2, self.sh * 0.93,
+                                    text="💡 你的选择将影响故事走向", fill="#71717a",
+                                    font=("微软雅黑", 16))
         else:
+            # 处理特殊节点（如只有 hidden_clue 的节点）
+            if "jump" in node:
+                self.idx = node["jump"]
+                self.render_frame()
+                return
+            
+            # 跳过没有 content 的节点，直接到下一个
+            if "content" not in node:
+                self.idx += 1
+                if self.idx < len(self.script):
+                    self.render_frame()
+                else:
+                    self.render_menu()
+                return
+            
+            # 显示人物立绘
+            self.render_character(node)
+
             # 对话框：创建对话框遮罩
             m, h = 80, 250
             self.canvas.create_rectangle(m, self.sh - h - m, self.sw - m, self.sh - m, fill="black", stipple="gray75",
@@ -454,38 +831,275 @@ class AntiFraudGame:
             self.typing_index = 0
 
             self.content_text_id = self.canvas.create_text(m + 50, self.sh - h + 60, text="", fill="white",
-                                                          font=("微软雅黑", 20), anchor="nw", width=self.sw - 250)
+                                                           font=("微软雅黑", 20), anchor="nw", width=self.sw - 250)
             self.cursor_text_id = self.canvas.create_text(m + 50, self.sh - h + 60, text="|", fill="#ff8906",
                                                           font=("微软雅黑", 20), anchor="nw")
 
             self.start_typing()
 
+    def render_status_bars(self):
+        """渲染信任值和怀疑值状态条（仅显示变化动画）"""
+        # 不再直接显示状态条，改为在变化时显示动画效果
+        pass
+
+    def show_status_change_animation(self, status_type, change_value):
+        """显示状态变化动画
+        
+        Args:
+            status_type: 'trust' 或 'suspicion'
+            change_value: 变化值（正数为上升，负数为下降）
+        """
+        # 计算显示位置（屏幕中央偏上）
+        center_x = self.sw // 2
+        center_y = self.sh * 0.35
+        
+        # 根据类型和变化值确定颜色和图标
+        if status_type == "trust":
+            icon = "❤️"
+            color = "#2ed573" if change_value > 0 else "#ff4757"
+            text_prefix = "信任"
+        else:  # suspicion
+            icon = "🔍"
+            color = "#ff4757" if change_value > 0 else "#2ed573"
+            text_prefix = "怀疑"
+        
+        # 构建提示文本
+        if change_value > 0:
+            change_text = f"+{change_value}"
+            arrow = "↑"
+        else:
+            change_text = str(change_value)
+            arrow = "↓"
+        
+        display_text = f"{icon} {text_prefix} {arrow} {change_text}"
+        
+        # 创建动画文本
+        anim_label = tk.Label(self.root, text=display_text, 
+                             font=("微软雅黑", 36, "bold"),
+                             fg=color, bg="#1a1a2e",
+                             padx=30, pady=15,
+                             bd=3, relief="raised")
+        
+        # 将标签放在画布上
+        self.canvas.create_window(center_x, center_y, window=anim_label, tags="status_anim")
+        
+        # 添加光晕效果
+        glow_radius = 150
+        for i in range(3):
+            alpha = 0.3 - i * 0.1
+            self.canvas.create_oval(
+                center_x - glow_radius - i*20, center_y - glow_radius - i*20,
+                center_x + glow_radius + i*20, center_y + glow_radius + i*20,
+                outline=color, width=3, stipple=["gray75", "gray50", "gray25"][i],
+                tags="status_anim"
+            )
+        
+        # 创建粒子效果
+        self.effects_manager.create_floating_particles(count=15, color=color)
+        
+        # 2秒后淡出并删除
+        def fade_out():
+            try:
+                anim_label.destroy()
+                self.canvas.delete("status_anim")
+            except:
+                pass
+        
+        self.root.after(2000, fade_out)
+
+    def update_trust_with_animation(self, value):
+        """更新信任值并显示动画"""
+        old_value = self.state_manager.trust_value
+        self.state_manager.update_trust(value)
+        change = self.state_manager.trust_value - old_value
+        if change != 0:
+            self.show_status_change_animation("trust", change)
+
+    def update_suspicion_with_animation(self, value):
+        """更新怀疑值并显示动画"""
+        old_value = self.state_manager.suspicion_value
+        self.state_manager.update_suspicion(value)
+        change = self.state_manager.suspicion_value - old_value
+        if change != 0:
+            self.show_status_change_animation("suspicion", change)
+
+    def render_character(self, node):
+        """根据角色渲染人物立绘（支持等比例缩放、多形象切换和多角色叠加）"""
+        role = node.get("role", "")
+        bg_key = node.get("bg", "index")
+
+        # 优先使用 show_characters 字段（支持多角色叠加显示）
+        if "show_characters" in node and node["show_characters"]:
+            self._render_multiple_characters(node["show_characters"])
+            return
+
+        # 兼容旧逻辑：根据 role 字段显示单个人物
+        if role == "林舒学姐":
+            char_key = self.get_linshu_character(bg_key)
+            x_pos = self.sw * 0.12
+        elif role in ["林警官", "神秘声音"]:
+            char_key = self.role_to_character.get(role)
+            x_pos = self.sw * 0.12
+        elif role in ["民警"]:
+            char_key = self.role_to_character.get(role)
+            x_pos = self.sw * 0.78
+        elif role in ["周学长"]:
+            char_key = self.role_to_character.get(role)
+            x_pos = self.sw * 0.78
+        elif role in ["辅导员"]:
+            char_key = self.role_to_character.get(role)
+            x_pos = self.sw * 0.78
+        elif role in ["室友A", "同学"]:
+            char_key = self.role_to_character.get(role)
+            x_pos = self.sw * 0.12
+        elif role in ["室友B", "生科院学生"]:
+            char_key = self.role_to_character.get(role)
+            x_pos = self.sw * 0.78
+        else:
+            return
+
+        if char_key and char_key in self.characters:
+            char_img = self.characters[char_key]
+            info = self.character_info.get(char_key, {"width": int(self.sw * 0.2), "height": int(self.sh * 0.42)})
+            char_height = info["height"]
+
+            dialog_top = self.sh - 250 - 80
+            y_pos = dialog_top - 60
+
+            self.canvas.create_image(x_pos, y_pos, image=char_img, anchor="sw")
+
+    def _render_multiple_characters(self, char_list):
+        """渲染多个角色叠加显示
+        
+        Args:
+            char_list: 角色key列表，如 ["xiaxia", "laodan", "xiaogao"]
+        """
+        if not char_list:
+            return
+
+        dialog_top = self.sh - 250 - 80
+        y_pos = dialog_top - 60
+        
+        # 角色位置策略：根据角色数量动态分配位置
+        char_count = len(char_list)
+        
+        # 定义位置权重（屏幕百分比，从左到右分布）
+        # 单角色：居中偏左
+        # 双角色：左右分布
+        # 三角色：左、中、右分布
+        
+        if char_count == 1:
+            positions = [0.25]  # 单角色靠左
+        elif char_count == 2:
+            positions = [0.15, 0.45]  # 两个角色左右分布
+        elif char_count == 3:
+            positions = [0.08, 0.30, 0.52]  # 三个角色从左到右
+        else:
+            # 超过3个角色，平均分布
+            spacing = 0.35 / (char_count - 1)
+            positions = [0.08 + i * spacing for i in range(char_count)]
+        
+        # 角色名字映射
+        self.char_name_map = {
+            "xiaxia": "小夏",
+            "laodan": "老蛋",
+            "xiaogao": "小高",
+            "fudaoyuan": "辅导员",
+            "security_teacher": "保卫处老师"
+        }
+        
+        # 渲染每个角色
+        for i, char_key in enumerate(char_list):
+            if char_key and char_key in self.characters:
+                char_img = self.characters[char_key]
+                info = self.character_info.get(char_key, {"width": int(self.sw * 0.2), "height": int(self.sh * 0.42)})
+                
+                # 缩放高度（后面的角色稍微小一点，增加层次感）
+                scale_factor = 1.0 - (i * 0.05) if i > 0 else 1.0
+                char_height = int(info["height"] * scale_factor)
+                char_width = int(info["width"] * scale_factor)
+                
+                x_pos = self.sw * positions[i]
+                self.canvas.create_image(x_pos, y_pos, image=char_img, anchor="sw")
+                
+                # 添加人物名字标注
+                char_name = self.char_name_map.get(char_key, char_key)
+                name_y = y_pos + 20
+                # 名字背景
+                name_width = len(char_name) * 30 + 20
+                self.canvas.create_rectangle(
+                    x_pos - name_width//2, name_y,
+                    x_pos + name_width//2, name_y + 35,
+                    fill="#1a1a2e", outline="#ff8906", width=2
+                )
+                # 名字文字
+                self.canvas.create_text(x_pos, name_y + 18, text=char_name,
+                                      fill="#ffffff", font=("微软雅黑", 18, "bold"),
+                                      anchor="center")
+
+    def get_linshu_character(self, bg_key):
+        """根据场景选择林舒学姐的不同形象"""
+        if bg_key == "pg6":
+            return "linshu3"
+        elif bg_key == "pg3":
+            return "linshu2"
+        elif bg_key == "pg2":
+            self.linshu_index = (self.linshu_index + 1) % 3
+            return self.linshu_images[self.linshu_index]
+        else:
+            self.linshu_index = (self.linshu_index + 1) % len(self.linshu_images)
+            return self.linshu_images[self.linshu_index]
+
     def render_ending(self, ending_node):
         """渲染结局画面"""
         self.clear_all_widgets()
         self.canvas.delete("all")
-        # 停止自动播放
+        self.effects_manager.clear_all()
         if self.auto_play_id:
             self.root.after_cancel(self.auto_play_id)
             self.auto_play_id = None
         self.auto_play = False
 
+        # 解锁对应成就
+        ending_id = ending_node.get("ending_id")
+        achievement_unlocked = False
+        if ending_id and self.current_chapter:
+            achievement_id = f"{self.current_chapter}_{ending_id}"
+            if self.state_manager.unlock_achievement(achievement_id):
+                achievement_unlocked = True
+                # 检查是否解锁了所有结局成就
+                self._check_all_achievements()
+
+        # 只有好结局才能解锁下一章节
+        ending_type = ending_node.get("ending_type", "normal")
+        if ending_type in ["good", "best", "hidden"]:
+            self.unlock_next_chapter()
+            chapter_unlocked = True
+        else:
+            chapter_unlocked = False
+
         bg_key = ending_node.get("bg", "index")
         self.canvas.create_image(0, 0, image=self.images[bg_key], anchor="nw")
 
-        # 半透明黑色遮罩
         self.canvas.create_rectangle(0, 0, self.sw, self.sh, fill="black", stipple="gray75")
 
-        # 根据结局类型设置颜色
-        ending_type = ending_node.get("ending_type", "normal")
         if ending_type == "bad":
-            title_color = "#ff4757"  # 红色
-        elif ending_type == "good" or ending_type == "best":
-            title_color = "#2ed573"  # 绿色
+            title_color = "#ff4757"
+            self.effects_manager.create_alert_particles(self.sw // 2, self.sh // 2)
+        elif ending_type == "good":
+            title_color = "#2ed573"
+            self.effects_manager.create_success_particles(self.sw // 2, self.sh // 2)
+        elif ending_type == "best":
+            title_color = "#2ed573"
+            self.effects_manager.create_success_particles(self.sw // 2, self.sh // 2)
+            self.effects_manager.draw_light_ray(self.sw // 2, self.sh // 3, intensity=0.4)
         elif ending_type == "hidden":
-            title_color = "#ffd700"  # 金色
+            title_color = "#ffd700"
+            self.effects_manager.create_gold_particles(self.sw // 2, self.sh // 2)
+            self.effects_manager.draw_light_ray(self.sw // 2, self.sh // 3, intensity=0.5)
         else:
-            title_color = "#ff8906"  # 橙色
+            title_color = "#ff8906"
+            self.effects_manager.create_particles(self.sw // 2, self.sh // 2)
 
         # 结局标题
         self.canvas.create_text(self.sw / 2, self.sh * 0.25, text=ending_node.get("ending_name", "结局"),
@@ -496,6 +1110,53 @@ class AntiFraudGame:
         self.canvas.create_text(self.sw / 2, self.sh * 0.5, text=content, fill="white",
                                 font=("微软雅黑", 20), width=self.sw - 200, justify="center")
 
+        # 显示成就解锁提示
+        if achievement_unlocked:
+            self.canvas.create_text(self.sw / 2, self.sh * 0.68,
+                                    text="🏆 成就解锁！",
+                                    fill="#ffd700", font=("微软雅黑", 24, "bold"))
+            # 添加金色粒子效果
+            self.effects_manager.create_gold_particles(self.sw // 2, self.sh * 0.68)
+
+        # 显示统计信息
+        stats_y = self.sh * 0.73 if achievement_unlocked else self.sh * 0.68
+        if self.state_manager.money_lost > 0:
+            self.canvas.create_text(self.sw / 2, stats_y,
+                                    text=f"💰 累计损失: {self.state_manager.money_lost}元",
+                                    fill="#ff4757", font=("微软雅黑", 18))
+            stats_y += 0.05 * self.sh
+
+        if self.state_manager.clues_collected:
+            self.canvas.create_text(self.sw / 2, stats_y,
+                                    text=f"🔍 收集线索: {len(self.state_manager.clues_collected)}条",
+                                    fill="#ffd700", font=("微软雅黑", 18))
+            stats_y += 0.05 * self.sh
+
+        # 检查是否解锁了新章节
+        new_chapter_unlocked = False
+        chapters = self.chapter_manager.chapters
+        for chapter in chapters:
+            if chapter["id"] != self.current_chapter and chapter["unlocked"]:
+                current_idx = None
+                unlock_idx = None
+                for i, c in enumerate(chapters):
+                    if c["id"] == self.current_chapter:
+                        current_idx = i
+                    if c["id"] == chapter["id"]:
+                        unlock_idx = i
+                if current_idx is not None and unlock_idx == current_idx + 1:
+                    new_chapter_unlocked = True
+                    break
+
+        if new_chapter_unlocked:
+            self.canvas.create_text(self.sw / 2, self.sh * 0.75,
+                                    text="🎉 恭喜！新章节已解锁！",
+                                    fill="#ffd700", font=("微软雅黑", 24, "bold"))
+        elif not chapter_unlocked:
+            self.canvas.create_text(self.sw / 2, self.sh * 0.75,
+                                    text="⚠️ 达成好结局才能解锁下一章\n（good/best/hidden结局）",
+                                    fill="#ff8906", font=("微软雅黑", 18))
+
         # 返回菜单按钮
         btn_w = 300
         btn = tk.Label(self.root, text="返回主菜单", font=("微软雅黑", 18), bg="#2d3436", fg="white",
@@ -503,14 +1164,13 @@ class AntiFraudGame:
         btn.bind("<Button-1>", lambda e: self.reset_and_return_menu())
         btn.bind("<Enter>", lambda e: btn.config(bg="#ff8906"))
         btn.bind("<Leave>", lambda e: btn.config(bg="#2d3436"))
-        self.canvas.create_window(self.sw / 2, self.sh * 0.85, window=btn, width=btn_w)
+        self.canvas.create_window(self.sw / 2, self.sh * 0.88, window=btn, width=btn_w)
 
     def reset_and_return_menu(self):
         """重置游戏状态并返回菜单"""
-        self.flags = set()
-        self.clues_collected = []
-        self.money_lost = 0
-        self.current_ending = None
+        self.state_manager.reset()
+        # 清空选择历史
+        self.choice_history = []
         self.render_menu()
 
     def start_typing(self):
@@ -526,8 +1186,8 @@ class AntiFraudGame:
             current_text = self.typing_text[:self.typing_index]
             self.canvas.itemconfig(self.content_text_id, text=current_text)
             self.canvas.coords(self.cursor_text_id,
-                              self.canvas.bbox(self.content_text_id)[2],
-                              self.canvas.bbox(self.content_text_id)[1])
+                               self.canvas.bbox(self.content_text_id)[2],
+                               self.canvas.bbox(self.content_text_id)[1])
             self.typing_id = self.root.after(self.typing_speed, self.typing)
         else:
             self.canvas.delete(self.cursor_text_id)
@@ -536,34 +1196,54 @@ class AntiFraudGame:
                                     font=("微软雅黑", 14))
 
     def render_control_bar(self):
-        # 自动播放按钮
-        auto_text = "⏸️ 暂停" if self.auto_play else "▶️ 自动"
-        auto_btn = tk.Label(self.root, text=auto_text, font=("微软雅黑", 12), bg="#444", fg="white", padx=10, pady=5,
-                            cursor="hand2")
-        auto_btn.bind("<Button-1>", lambda e: self.toggle_auto_play())
-        self.canvas.create_window(self.sw - 250, 40, window=auto_btn)
+        """渲染右上角控制栏（极简版）"""
+        # 按钮配置
+        buttons = [
+            ("⏩", "快进到下一选项", lambda: self.fast_forward_to_next_choice()),
+            ("▶" if not self.auto_play else "⏸", "自动播放", lambda: self.toggle_auto_play()),
+            ("⏪", "快退到上一选项", lambda: self.fast_backward_to_previous_choice()),
+            ("💾", "保存进度", lambda: self.save_game()),
+            ("⚙", "游戏设置", lambda: self.show_settings_popup()),
+        ]
 
-        save_btn = tk.Label(self.root, text="💾 存档", font=("微软雅黑", 12), bg="#444", fg="white", padx=10, pady=5,
-                            cursor="hand2")
-        save_btn.bind("<Button-1>", lambda e: self.save_game())
-        self.canvas.create_window(self.sw - 160, 40, window=save_btn)
+        # 按钮位置（右上角）
+        start_x = self.sw - 30
+        start_y = 20
+        spacing = 38
 
-        settings_popup_btn = tk.Label(self.root, text="⚙️ 设置", font=("微软雅黑", 12), bg="#444", fg="white", padx=10, pady=5,
-                            cursor="hand2")
-        settings_popup_btn.bind("<Button-1>", lambda e: self.show_settings_popup())
-        self.canvas.create_window(self.sw - 70, 40, window=settings_popup_btn)
+        for i, (text, tip, cmd) in enumerate(buttons):
+            btn = tk.Label(self.root, text=text, font=("微软雅黑", 12),
+                           bg="#2d3436", fg="white", padx=6, pady=3,
+                           cursor="hand2")
+            btn.bind("<Button-1>", lambda e, c=cmd: c())
+            btn.bind("<Enter>", lambda e, b=btn, t=tip: [b.config(bg="#444"), self.show_tooltip(t)])
+            btn.bind("<Leave>", lambda e, b=btn: [b.config(bg="#2d3436"), self.hide_tooltip()])
+            self.canvas.create_window(start_x - i * spacing, start_y, window=btn)
+
+    def show_tooltip(self, text):
+        """显示提示"""
+        if hasattr(self, 'tooltip'):
+            self.tooltip.destroy()
+        self.tooltip = tk.Label(self.root, text=text, font=("微软雅黑", 10),
+                                bg="#ffffe0", fg="#333", padx=8, pady=4)
+        self.tooltip.place(x=self.sw - 120, y=50)
+
+    def hide_tooltip(self):
+        """隐藏提示"""
+        if hasattr(self, 'tooltip'):
+            self.tooltip.destroy()
+            delattr(self, 'tooltip')
 
     def start_game(self):
         # 重置游戏状态
-        self.flags = set()
-        self.clues_collected = []
-        self.money_lost = 0
-        self.current_ending = None
+        self.state_manager.reset()
         self.auto_play = False
         if self.auto_play_id:
             self.root.after_cancel(self.auto_play_id)
             self.auto_play_id = None
         self.idx = 0
+        # 清空选择历史
+        self.choice_history = []
         self.render_frame()
 
     def next_scene(self, event):
@@ -612,7 +1292,7 @@ class AntiFraudGame:
                 self.idx += 1
             self.render_frame()
             # 继续检查下一个节点
-            if self.auto_play:
+            if self.auto_play and self.idx < len(self.script):
                 next_node = self.script[self.idx]
                 if next_node.get("type") == "choice" or next_node.get("type") == "ending":
                     return
@@ -652,19 +1332,134 @@ class AntiFraudGame:
         self.canvas.create_text(self.sw - 180, self.sh - 120, text="▼ 点击继续", fill="#71717a",
                                 font=("微软雅黑", 14))
 
+    def fast_forward_to_next_choice(self):
+        """快进到下一个选项节点"""
+        if self.idx < 0 or self.idx >= len(self.script):
+            return
+
+        node = self.script[self.idx]
+        if node.get("type") == "choice" or node.get("type") == "ending":
+            messagebox.showinfo("提示", "当前已经是选择节点或结局，无法继续快进")
+            return
+
+        if self.typing_id:
+            self.root.after_cancel(self.typing_id)
+            self.typing_id = None
+
+        visited = set()
+        max_iterations = len(self.script) * 2
+        found_choice = False
+
+        while self.idx < len(self.script):
+            if self.idx in visited:
+                break
+            visited.add(self.idx)
+
+            if max_iterations <= 0:
+                break
+            max_iterations -= 1
+
+            if "jump" in node:
+                self.idx = node["jump"]
+            else:
+                self.idx += 1
+
+            if self.idx >= len(self.script):
+                break
+
+            node = self.script[self.idx]
+
+            if node.get("type") == "choice" or node.get("type") == "ending":
+                found_choice = True
+                break
+
+        if not found_choice:
+            messagebox.showinfo("提示", "已到达剧本末尾，没有更多选项节点")
+            self.idx = len(self.script) - 1
+
+        self.render_frame()
+
+    def fast_backward_to_previous_choice(self):
+        """快退到上一个选项节点（优先使用历史记录，没有则向前搜索）"""
+        if self.idx <= 0 or self.idx >= len(self.script):
+            messagebox.showinfo("提示", "已到达剧本开头，无法继续回退")
+            return
+
+        if self.typing_id:
+            self.root.after_cancel(self.typing_id)
+            self.typing_id = None
+        
+        # 策略1: 优先使用历史记录（更准确）
+        if len(self.choice_history) > 0:
+            previous_choice_idx = self.choice_history.pop()
+            print(f"⏪ 使用历史记录回退到节点: {previous_choice_idx}")
+            self.idx = previous_choice_idx
+            self.render_frame()
+            return
+        
+        # 策略2: 如果没有历史记录，则向前搜索选择节点（备用方案）
+        print(f"⏪ 历史记录为空，使用向前搜索，从节点 {self.idx} 开始")
+        found_choice = False
+        temp_idx = self.idx - 1
+
+        while temp_idx >= 0:
+            node = self.script[temp_idx]
+            if node.get("type") == "choice":
+                self.idx = temp_idx
+                found_choice = True
+                print(f"⏪ 搜索到选择节点: {temp_idx}")
+                break
+            temp_idx -= 1
+
+        if found_choice:
+            self.render_frame()
+        else:
+            messagebox.showinfo("提示", "前面没有更多选项节点了")
+
     def go_to(self, target, option=None):
-        # 设置标记
-        if option and "set_flag" in option:
-            self.flags.add(option["set_flag"])
-            # 特殊处理：seek_help后根据条件分流到结局4或结局5
-            if option["set_flag"] == "seek_help":
-                # 如果有keep_distance标记且收集了3个线索，跳转结局5
-                if "keep_distance" in self.flags and len(self.clues_collected) >= 3:
-                    target = 88  # 结局5：迷雾真相
-                else:
-                    target = 75  # 结局4：反诈先锋
+        """跳转到指定节点"""
+        # 边界检查
+        if target < 0 or target >= len(self.script):
+            print(f"❌ 错误：跳转索引 {target} 超出范围 (0-{len(self.script)-1})")
+            messagebox.showerror("错误", f"剧情节点索引错误：{target}\n请联系开发者修复")
+            return
+        
+        # 检查目标节点是否存在
+        if target >= len(self.script):
+            print(f"❌ 错误：目标节点 {target} 不存在")
+            return
+        
+        # 如果有 option，说明是用户做了选择，记录当前选择节点位置用于回退
+        if option:
+            self.choice_history.append(self.idx)
+            print(f"📝 记录选择历史: 当前节点 {self.idx}")
+        
+        target_node = self.script[target]
+        print(f"✅ 跳转到节点 {target}: {target_node.get('role', 'N/A')} - {target_node.get('content', 'N/A')[:30]}...")
+        
+        # 处理选项的效果
+        if option:
+            # 处理标记
+            if "set_flag" in option:
+                self.state_manager.add_flag(option["set_flag"])
+
+            # 处理金钱
+            if "set_money" in option:
+                self.state_manager.add_money(option["set_money"])
+                if option["set_money"] < 0:
+                    self.effects_manager.create_alert_particles(self.sw // 2, self.sh // 2)
+
+            # 处理信任值
+            if "trust" in option:
+                self.update_trust_with_animation(option["trust"])
+
+            # 处理怀疑值
+            if "suspicion" in option:
+                self.update_suspicion_with_animation(option["suspicion"])
+
         self.idx = target
         self.render_frame()
+
         # 选择后如果自动播放开启，继续自动播放
         if self.auto_play:
             self.schedule_auto_play()
@@ -736,32 +1531,62 @@ class AntiFraudGame:
         """
         self.clear_all_widgets()
         self.canvas.delete("all")
+        self.effects_manager.clear_all()
 
-        # 半透明背景
         self.canvas.create_rectangle(0, 0, self.sw, self.sh, fill="#0f0e17", stipple="gray50")
 
+        self.effects_manager.create_floating_particles(count=15, color="#00d4ff")
+
         # 标题
-        self.canvas.create_text(self.sw / 2, self.sh * 0.2, text="游戏设置", fill="#ff8906",
+        self.canvas.create_text(self.sw / 2, self.sh * 0.15, text="游戏设置", fill="#ff8906",
                                 font=("黑体", 60, "bold"))
 
         # BGM音量设置
-        self.canvas.create_text(self.sw / 2 - 150, self.sh * 0.4, text="BGM音量", fill="white",
+        self.canvas.create_text(self.sw / 2 - 230, self.sh * 0.35, text="BGM音量", fill="white",
                                 font=("微软雅黑", 24), anchor="e")
 
         # 音量滑块
-        self.volume_var = tk.DoubleVar(value=self.bgm_volume * 100)
+        self.volume_var = tk.DoubleVar(value=self.audio_manager.get_volume() * 100)
         volume_slider = tk.Scale(self.root, from_=0, to=100, orient=tk.HORIZONTAL,
-                                  length=400, variable=self.volume_var,
-                                  command=self.on_volume_change,
-                                  bg="#2d3436", fg="white", highlightthickness=0,
-                                  troughcolor="#555", activebackground="#ff8906",
-                                  font=("微软雅黑", 14))
-        self.canvas.create_window(self.sw / 2 + 100, self.sh * 0.4, window=volume_slider)
+                                 length=400, variable=self.volume_var,
+                                 command=self.on_volume_change,
+                                 bg="#2d3436", fg="white", highlightthickness=0,
+                                 troughcolor="#555", activebackground="#ff8906",
+                                 font=("微软雅黑", 14))
+        self.canvas.create_window(self.sw / 2 + 40, self.sh * 0.35, window=volume_slider)
 
         # 音量数值显示
-        self.volume_label = tk.Label(self.root, text=f"{int(self.bgm_volume * 100)}%",
+        self.volume_label = tk.Label(self.root, text=f"{int(self.audio_manager.get_volume() * 100)}%",
                                      font=("微软雅黑", 20), bg="#2d3436", fg="white")
-        self.canvas.create_window(self.sw / 2 + 350, self.sh * 0.4, window=self.volume_label)
+        self.canvas.create_window(self.sw / 2 + 320, self.sh * 0.35, window=self.volume_label)
+
+        # 静音按钮
+        mute_text = "🔇" if self.audio_manager.is_muted() else "🔊"
+        self.mute_btn = tk.Label(self.root, text=mute_text, font=("微软雅黑", 24),
+                                bg="#2d3436", fg="white", padx=10, pady=5, cursor="hand2")
+        self.mute_btn.bind("<Button-1>", self.toggle_mute)
+        self.mute_btn.bind("<Enter>", lambda e: self.mute_btn.config(bg="#ff8906"))
+        self.mute_btn.bind("<Leave>", lambda e: self.mute_btn.config(bg="#2d3436"))
+        self.canvas.create_window(self.sw / 2 + 430, self.sh * 0.35, window=self.mute_btn)
+
+        # 自动播放延迟设置
+        self.canvas.create_text(self.sw / 2 - 230, self.sh * 0.48, text="自动播放延迟", fill="white",
+                                font=("微软雅黑", 24), anchor="e")
+
+        # 自动播放延迟滑块(500-5000,步长100)
+        self.auto_play_delay_var = tk.IntVar(value=self.auto_play_delay)
+        delay_slider = tk.Scale(self.root, from_=500, to=5000, orient=tk.HORIZONTAL,
+                               length=400, variable=self.auto_play_delay_var,
+                               command=self.on_auto_play_delay_change,
+                               bg="#2d3436", fg="white", highlightthickness=0,
+                               troughcolor="#555", activebackground="#ff8906",
+                               font=("微软雅黑", 14), resolution=100)
+        self.canvas.create_window(self.sw / 2 + 40, self.sh * 0.48, window=delay_slider)
+        
+        # 自动播放延迟数值显示
+        self.delay_label = tk.Label(self.root, text=f"{self.auto_play_delay}ms",
+                                    font=("微软雅黑", 20), bg="#2d3436", fg="white")
+        self.canvas.create_window(self.sw / 2 + 320, self.sh * 0.48, window=self.delay_label)
 
         # 返回按钮 - 根据来源显示不同按钮
         if return_to_game:
@@ -776,7 +1601,7 @@ class AntiFraudGame:
         back_btn.bind("<Button-1>", lambda e: back_cmd())
         back_btn.bind("<Enter>", lambda e: back_btn.config(bg="#ff8906"))
         back_btn.bind("<Leave>", lambda e: back_btn.config(bg="#2d3436"))
-        self.canvas.create_window(self.sw / 2, self.sh * 0.6, window=back_btn)
+        self.canvas.create_window(self.sw / 2, self.sh * 0.65, window=back_btn)
 
     def on_volume_change(self, value):
         """音量滑块变化时的回调"""
@@ -784,15 +1609,88 @@ class AntiFraudGame:
         self.set_bgm_volume(volume)
         self.volume_label.config(text=f"{int(volume * 100)}%")
 
+    def on_auto_play_delay_change(self, value):
+        """自动播放延迟滑块变化时的回调"""
+        delay = int(value)
+        self.auto_play_delay = delay
+        self.save_auto_play_delay()
+        self.delay_label.config(text=f"{delay}ms")
+
+    def toggle_mute(self, event=None):
+        """切换静音状态"""
+        is_muted = self.audio_manager.toggle_mute()
+        # 更新静音按钮图标
+        self.mute_btn.config(text="🔇" if is_muted else "🔊")
+
     def quit_game(self):
-        if messagebox.askyesno("退出确认", "确定要离开咸师反诈迷雾吗？"):
-            self.root.destroy()
+        """退出游戏 - 使用自定义弹窗避免被全屏遮挡"""
+        self.show_quit_confirm()
+
+    def show_quit_confirm(self):
+        """自定义退出确认弹窗（解决全屏下messagebox被遮挡问题）"""
+        # 半透明遮罩
+        self.quit_overlay = tk.Canvas(self.root, width=self.sw, height=self.sh, highlightthickness=0)
+        self.quit_overlay.place(x=0, y=0)
+        self.quit_overlay.create_rectangle(0, 0, self.sw, self.sh, fill="#000000", stipple="gray25")
+
+        # 弹窗容器
+        popup_w, popup_h = 420, 260
+        popup_x = (self.sw - popup_w) // 2
+        popup_y = (self.sh - popup_h) // 2
+
+        self.quit_frame = tk.Frame(self.root, bg="#2d3436", width=popup_w, height=popup_h,
+                                   bd=2, relief="solid", highlightbackground="#ff4757", highlightthickness=2)
+        self.quit_frame.place(x=popup_x, y=popup_y)
+
+        # 标题
+        tk.Label(self.quit_frame, text="⚠️ 退出确认", font=("黑体", 26, "bold"),
+                 bg="#2d3436", fg="#ff4757", pady=20).pack()
+
+        # 确认文本
+        tk.Label(self.quit_frame, text="确定要离开「咸师反诈迷雾」吗？", font=("微软雅黑", 16),
+                 bg="#2d3436", fg="white", pady=10).pack()
+
+        # 按钮容器
+        btn_frame = tk.Frame(self.quit_frame, bg="#2d3436")
+        btn_frame.pack(pady=25)
+
+        # 确认退出按钮
+        confirm_btn = tk.Label(btn_frame, text="确认退出", font=("微软雅黑", 16, "bold"),
+                               bg="#c0392b", fg="white", padx=35, pady=10, cursor="hand2")
+        confirm_btn.pack(side="left", padx=15)
+        confirm_btn.bind("<Button-1>", lambda e: self.do_quit())
+        confirm_btn.bind("<Enter>", lambda e: confirm_btn.config(bg="#e74c3c"))
+        confirm_btn.bind("<Leave>", lambda e: confirm_btn.config(bg="#c0392b"))
+
+        # 取消按钮
+        cancel_btn = tk.Label(btn_frame, text="取消退出", font=("微软雅黑", 16, "bold"),
+                              bg="#444", fg="white", padx=35, pady=10, cursor="hand2")
+        cancel_btn.pack(side="left", padx=15)
+        cancel_btn.bind("<Button-1>", lambda e: self.close_quit_confirm())
+        cancel_btn.bind("<Enter>", lambda e: cancel_btn.config(bg="#666"))
+        cancel_btn.bind("<Leave>", lambda e: cancel_btn.config(bg="#444"))
+
+    def close_quit_confirm(self):
+        """关闭退出确认弹窗"""
+        if hasattr(self, 'quit_frame'):
+            self.quit_frame.destroy()
+            del self.quit_frame
+        if hasattr(self, 'quit_overlay'):
+            self.quit_overlay.destroy()
+            del self.quit_overlay
+
+    def do_quit(self):
+        """真正执行退出"""
+        self.close_quit_confirm()
+        self.root.destroy()
 
     def clear_all_widgets(self):
         for w in self.root.winfo_children():
-            if isinstance(w, (tk.Label, tk.Scale)):
+            # 跳过主画布，只删除其他控件
+            if w == self.canvas:
+                continue
+            if isinstance(w, (tk.Label, tk.Scale, tk.Frame, tk.Canvas, tk.Scrollbar)):
                 w.destroy()
-
 
 if __name__ == "__main__":
     root = tk.Tk()
